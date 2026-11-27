@@ -29,7 +29,10 @@ program
   .description('create the database schema (safe to re-run)')
   .action(() =>
     withDatabase(async (pool, config) => {
-      await migrate(pool, config);
+      const { duplicatesRemoved } = await migrate(pool, config);
+      if (duplicatesRemoved > 0) {
+        console.log(`Removed ${duplicatesRemoved} duplicate documents (drive-letter case).`);
+      }
       console.log(`Database ready (embeddings: ${config.embedModel}, ${config.embedDim} dims).`);
     }),
   );

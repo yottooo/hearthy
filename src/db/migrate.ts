@@ -7,6 +7,9 @@ interface SchemaMeta {
   embedDim: number;
 }
 
+/** Added after the first release; its absence means the schema predates keyword search. */
+const KEYWORD_INDEX = 'chunks_tsv_idx';
+
 function schemaSql(embedDim: number): string {
   return `
     CREATE EXTENSION IF NOT EXISTS vector;
@@ -33,11 +36,22 @@ function schemaSql(embedDim: number): string {
 
     CREATE INDEX IF NOT EXISTS chunks_document_id_idx ON chunks (document_id);
     CREATE INDEX IF NOT EXISTS chunks_embedding_idx ON chunks USING hnsw (embedding vector_cosine_ops);
+
+    -- Full-text search for keyword retrieval. A generated column keeps it in step with content,
+    -- and ALTER (not CREATE TABLE) upgrades databases created before keyword search existed.
+    ALTER TABLE chunks ADD COLUMN IF NOT EXISTS
+      tsv tsvector GENERATED ALWAYS AS (to_tsvector('english', content)) STORED;
+    CREATE INDEX IF NOT EXISTS ${KEYWORD_INDEX} ON chunks USING gin (tsv);
   `;
 }
 
+export interface MigrateResult {
+  /** Documents deleted because the same file was also stored under an uppercase drive letter. */
+  duplicatesRemoved: number;
+}
+
 /** Creates the schema and records which embedding model it was built for. Safe to re-run. */
-export async function migrate(pool: Pool, config: Config): Promise<void> {
+export async function migrate(pool: Pool, config: Config): Promise<MigrateResult> {
   const existing = await readMeta(pool);
   if (existing) assertCompatible(existing, config);
 
@@ -47,6 +61,35 @@ export async function migrate(pool: Pool, config: Config): Promise<void> {
      ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`,
     [config.embedModel, String(config.embedDim)],
   );
+  return { duplicatesRemoved: await normaliseDocumentPaths(pool) };
+}
+
+/**
+ * Older versions keyed documents by path without normalising the Windows drive letter, so one file
+ * could be stored as both `d:/...` and `D:/...`. This keeps the uppercase copy, renames the rest
+ * to match `toDocumentPath` in src/ingest/loader.ts, and returns how many duplicates it deleted.
+ * A stale sha256 on the kept copy is harmless: the next ingest sees the mismatch and re-embeds.
+ */
+async function normaliseDocumentPaths(pool: Pool): Promise<number> {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    // Chunks of deleted documents go too (ON DELETE CASCADE).
+    const { rowCount } = await client.query(
+      `DELETE FROM documents l USING documents u
+        WHERE l.path ~ '^[a-z]:' AND u.path = upper(left(l.path, 1)) || substr(l.path, 2)`,
+    );
+    await client.query(
+      `UPDATE documents SET path = upper(left(path, 1)) || substr(path, 2) WHERE path ~ '^[a-z]:'`,
+    );
+    await client.query('COMMIT');
+    return rowCount ?? 0;
+  } catch (err) {
+    await client.query('ROLLBACK');
+    throw err;
+  } finally {
+    client.release();
+  }
 }
 
 /** Fails unless `init` has run with the same embedding model as the current config. */
@@ -54,6 +97,16 @@ export async function assertSchema(pool: Pool, config: Config): Promise<void> {
   const meta = await readMeta(pool);
   if (!meta) throw new HearthyError('The database is not initialised. Run: hearthy init');
   assertCompatible(meta, config);
+
+  const { rows } = await pool.query<{ t: string | null }>(`SELECT to_regclass($1)::text AS t`, [
+    KEYWORD_INDEX,
+  ]);
+  if (!rows[0]?.t) {
+    throw new HearthyError(
+      'The database schema is out of date (it has no keyword search index).\n' +
+        'Run "hearthy init" to upgrade it. Your documents are kept.',
+    );
+  }
 }
 
 export async function readMeta(pool: Pool): Promise<SchemaMeta | null> {
