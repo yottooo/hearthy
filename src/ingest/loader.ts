@@ -13,9 +13,21 @@ export interface SourceFile {
   sha256: string;
 }
 
-/** Normalises a path to an absolute, forward-slash form so the same file always gets the same key. */
+/**
+ * Uppercases a Windows drive letter (`d:/x` → `D:/x`). On Windows the drive letter's case follows
+ * whichever terminal started the process, so without this the same file gets two keys.
+ * POSIX paths start with `/` and are returned unchanged.
+ */
+export function normaliseDriveLetter(p: string): string {
+  return p.replace(/^([a-z]):/, (_, drive: string) => `${drive.toUpperCase()}:`);
+}
+
+/**
+ * Normalises a path to an absolute, forward-slash form with an uppercase drive letter, so the same
+ * file always gets the same key. Folder-name case (`d:/Projects` vs `d:/projects`) is not normalised.
+ */
 export function toDocumentPath(p: string): string {
-  return path.resolve(p).replaceAll('\\', '/');
+  return normaliseDriveLetter(path.resolve(p).replaceAll('\\', '/'));
 }
 
 /** Shows a stored path relative to the working directory when it lives under it. */

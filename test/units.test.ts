@@ -1,9 +1,16 @@
 import { describe, expect, it } from 'vitest';
 import { DEFAULTS, loadConfig, redactUrl } from '../src/config.js';
 import { HearthyError, isConnectionRefused } from '../src/errors.js';
-import { displayPath } from '../src/ingest/loader.js';
+import { displayPath, normaliseDriveLetter, toDocumentPath } from '../src/ingest/loader.js';
 import { embedPrefix, hasModel } from '../src/llm/ollama.js';
 import { buildMessages, citedPassages, SYSTEM_PROMPT } from '../src/rag/prompt.js';
+import {
+  candidateCount,
+  fuseRrf,
+  keywordQuery,
+  RRF_K,
+  type RetrievedChunk,
+} from '../src/rag/retrieve.js';
 
 describe('loadConfig', () => {
   it('uses defaults for unset or empty variables', () => {
@@ -68,13 +75,34 @@ describe('displayPath', () => {
   });
 });
 
+describe('normaliseDriveLetter', () => {
+  it('uppercases a lowercase drive letter and leaves everything else alone', () => {
+    expect(normaliseDriveLetter('d:/a/b.md')).toBe('D:/a/b.md');
+    expect(normaliseDriveLetter('D:/x')).toBe('D:/x');
+    expect(normaliseDriveLetter('/home/me/a.md')).toBe('/home/me/a.md');
+  });
+});
+
+describe('toDocumentPath', () => {
+  it.runIf(process.platform === 'win32')('gives one key whatever the drive-letter case', () => {
+    expect(toDocumentPath('d:\\x\\a.md')).toBe('D:/x/a.md');
+    expect(toDocumentPath('D:\\x\\a.md')).toBe('D:/x/a.md');
+  });
+});
+
 describe('buildMessages', () => {
   it('numbers each passage with its source and ends with the question', () => {
     const messages = buildMessages(
       'What is E4?',
       [
-        { path: '/docs/kettle.md', ord: 0, content: 'E4 means the kettle is dry.', score: 0.9 },
-        { path: '/docs/faq.md', ord: 2, content: 'Descale monthly.', score: 0.7 },
+        {
+          id: 1,
+          path: '/docs/kettle.md',
+          ord: 0,
+          content: 'E4 means the kettle is dry.',
+          score: 0.9,
+        },
+        { id: 2, path: '/docs/faq.md', ord: 2, content: 'Descale monthly.', score: 0.7 },
       ],
       (p) => p.replace('/docs/', ''),
     );
@@ -94,5 +122,97 @@ describe('citedPassages', () => {
 
   it('ignores numbers outside the retrieved range and non-citations', () => {
     expect(citedPassages('As [0] and [9] say, use array[i] or [x].', 5)).toEqual(new Set());
+  });
+});
+
+describe('keywordQuery', () => {
+  it('ORs the words together, lowercased and deduplicated', () => {
+    expect(keywordQuery('What does E4 mean? e4!')).toBe('what | does | e4 | mean');
+  });
+
+  it('drops tsquery operators and punctuation, so input cannot change the query structure', () => {
+    expect(keywordQuery("E4 & !dry | :* 'quote' (x)")).toBe('e4 | dry | quote | x');
+  });
+
+  it('keeps non-Latin letters such as Cyrillic', () => {
+    expect(keywordQuery('чл. 45 от Закона')).toBe('чл | 45 | от | закона');
+  });
+
+  it('returns null when there are no words', () => {
+    expect(keywordQuery('?!  ...')).toBeNull();
+    expect(keywordQuery('')).toBeNull();
+  });
+});
+
+describe('fuseRrf', () => {
+  const c = (id: number): RetrievedChunk => ({
+    id,
+    path: `/docs/${id}.md`,
+    ord: 0,
+    content: `chunk ${id}`,
+    score: 0.5,
+  });
+  const ids = (chunks: RetrievedChunk[]) => chunks.map((chunk) => chunk.id);
+
+  it('ranks a chunk found by both retrievers above chunks found by one', () => {
+    const fused = fuseRrf(
+      [
+        { name: 'vector', chunks: [c(1), c(2), c(3)] },
+        { name: 'keyword', chunks: [c(4), c(3)] },
+      ],
+      10,
+    );
+    // 3 is ranked 3rd and 2nd: 1/63 + 1/62 beats 1's 1/61 alone.
+    expect(ids(fused)).toEqual([3, 1, 4, 2]);
+    expect(fused[0]!.score).toBeCloseTo(1 / (RRF_K + 3) + 1 / (RRF_K + 2));
+  });
+
+  it('merges duplicates and records the rank from each list', () => {
+    const fused = fuseRrf(
+      [
+        { name: 'vector', chunks: [c(1), c(2)] },
+        { name: 'keyword', chunks: [c(2)] },
+      ],
+      10,
+    );
+    expect(fused).toHaveLength(2);
+    expect(fused.find((chunk) => chunk.id === 2)).toMatchObject({ vectorRank: 2, keywordRank: 1 });
+    expect(fused.find((chunk) => chunk.id === 1)).toMatchObject({ vectorRank: 1 });
+    expect(fused.find((chunk) => chunk.id === 1)!.keywordRank).toBeUndefined();
+  });
+
+  it('keeps one list order when the other is empty, and truncates to k', () => {
+    const fused = fuseRrf(
+      [
+        { name: 'vector', chunks: [c(5), c(6), c(7)] },
+        { name: 'keyword', chunks: [] },
+      ],
+      2,
+    );
+    expect(ids(fused)).toEqual([5, 6]);
+  });
+
+  it('breaks ties by vector rank, so equal scores have a stable order', () => {
+    const fused = fuseRrf(
+      [
+        { name: 'vector', chunks: [c(1), c(2)] },
+        { name: 'keyword', chunks: [c(2), c(1)] },
+      ],
+      10,
+    );
+    expect(ids(fused)).toEqual([1, 2]);
+  });
+
+  it('does not change the chunks it was given', () => {
+    const input = c(1);
+    fuseRrf([{ name: 'vector', chunks: [input] }], 1);
+    expect(input).toEqual(c(1));
+  });
+});
+
+describe('candidateCount', () => {
+  it('fetches at least 20 candidates, or 4x k for large k', () => {
+    expect(candidateCount(5)).toBe(20);
+    expect(candidateCount(10)).toBe(40);
   });
 });

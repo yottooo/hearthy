@@ -6,6 +6,7 @@ import { existsSync } from 'node:fs';
 import { mkdtemp, rm, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { toSql } from 'pgvector';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { DEFAULTS, type Config } from '../src/config.js';
 import { connect, type Pool } from '../src/db/client.js';
@@ -13,7 +14,7 @@ import { assertSchema, dropSchema, migrate } from '../src/db/migrate.js';
 import { HearthyError } from '../src/errors.js';
 import { ingest } from '../src/ingest/ingest.js';
 import type { Embedder } from '../src/llm/ollama.js';
-import { retrieve } from '../src/rag/retrieve.js';
+import { retrieve, retrieveHybrid, retrieveKeyword } from '../src/rag/retrieve.js';
 
 if (existsSync('.env')) process.loadEnvFile('.env');
 const databaseUrl = process.env.TEST_DATABASE_URL;
@@ -85,6 +86,72 @@ describe.skipIf(!databaseUrl)('pipeline (Postgres + pgvector)', () => {
     expect(rows[0]!.n).toBe(1);
 
     expect(await ingest(dir, deps())).toMatchObject({ unchanged: 1, updated: 0 });
+  });
+
+  it('finds exact tokens with keyword search, ignoring chunks without them', async () => {
+    await ingest(dir, deps());
+
+    const results = await retrieveKeyword(pool, 'What does error E4 mean?', 5);
+    expect(results).toHaveLength(1);
+    expect(results[0]!.path.endsWith('/kettle.md')).toBe(true);
+    expect(results[0]!.score).toBeGreaterThan(0);
+
+    // Stemming: "watering" matches "water" in both files. Stop words alone match nothing.
+    expect(await retrieveKeyword(pool, 'watering', 5)).toHaveLength(2);
+    expect(await retrieveKeyword(pool, 'what is the', 5)).toEqual([]);
+    expect(await retrieveKeyword(pool, '?!', 5)).toEqual([]);
+  });
+
+  it('fuses vector and keyword results, recording each rank', async () => {
+    await ingest(dir, deps());
+
+    const question = 'what does kettle error E4 mean';
+    const [query] = await fakeEmbedder.embed([question], 'query');
+    const results = await retrieveHybrid(pool, question, query!, 2);
+
+    expect(results).toHaveLength(2);
+    expect(results[0]!.path.endsWith('/kettle.md')).toBe(true);
+    expect(results[0]).toMatchObject({ vectorRank: 1, keywordRank: 1 });
+    expect(results[1]!.keywordRank).toBeUndefined();
+    expect(results[0]!.score).toBeGreaterThan(results[1]!.score);
+  });
+
+  it('upgrades a database created before keyword search, keeping its documents', async () => {
+    await ingest(dir, deps());
+    await pool.query('ALTER TABLE chunks DROP COLUMN tsv'); // also drops its index
+    await expect(assertSchema(pool, config)).rejects.toThrow(/hearthy init/);
+
+    await migrate(pool, config);
+    await assertSchema(pool, config);
+    const { rows } = await pool.query<{ n: number }>(
+      'SELECT count(*)::int AS n FROM chunks WHERE tsv IS NOT NULL',
+    );
+    expect(rows[0]!.n).toBe(2);
+    expect(await retrieveKeyword(pool, 'E4', 5)).toHaveLength(1);
+  });
+
+  it('merges documents stored under both drive-letter cases', async () => {
+    const [vector] = await fakeEmbedder.embed(['x'], 'document');
+    for (const docPath of ['d:/lib/a.md', 'D:/lib/a.md', 'd:/lib/b.md']) {
+      const { rows } = await pool.query<{ id: number }>(
+        `INSERT INTO documents (path, sha256) VALUES ($1, 'sha') RETURNING id`,
+        [docPath],
+      );
+      await pool.query(
+        `INSERT INTO chunks (document_id, ord, content, embedding) VALUES ($1, 0, 'x', $2)`,
+        [rows[0]!.id, toSql(vector!)],
+      );
+    }
+
+    expect(await migrate(pool, config)).toEqual({ duplicatesRemoved: 1 });
+    const { rows } = await pool.query<{ path: string }>('SELECT path FROM documents ORDER BY path');
+    expect(rows.map((row) => row.path)).toEqual(['D:/lib/a.md', 'D:/lib/b.md']);
+    const { rows: chunks } = await pool.query<{ n: number }>(
+      'SELECT count(*)::int AS n FROM chunks',
+    );
+    expect(chunks[0]!.n).toBe(2);
+
+    expect(await migrate(pool, config)).toEqual({ duplicatesRemoved: 0 });
   });
 
   it('refuses to run against a schema built for a different embedding model', async () => {

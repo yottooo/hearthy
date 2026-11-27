@@ -5,6 +5,7 @@ import { containsTerm, isRefusal, scoreAnswer, scoreRetrieval } from '../src/eva
 import type { RetrievedChunk } from '../src/rag/retrieve.js';
 
 const chunk = (content: string): RetrievedChunk => ({
+  id: 1,
   path: '/docs/a.md',
   ord: 0,
   content,
