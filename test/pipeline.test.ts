@@ -13,7 +13,8 @@ import { connect, type Pool } from '../src/db/client.js';
 import { assertSchema, dropSchema, migrate } from '../src/db/migrate.js';
 import { HearthyError } from '../src/errors.js';
 import { ingest } from '../src/ingest/ingest.js';
-import type { Embedder } from '../src/llm/ollama.js';
+import type { Embedder, LocalModels } from '../src/llm/ollama.js';
+import { ask, retrieveFor } from '../src/rag/ask.js';
 import { retrieve, retrieveHybrid, retrieveKeyword } from '../src/rag/retrieve.js';
 
 if (existsSync('.env')) process.loadEnvFile('.env');
@@ -102,6 +103,23 @@ describe.skipIf(!databaseUrl)('pipeline (Postgres + pgvector)', () => {
     expect(await retrieveKeyword(pool, '?!', 5)).toEqual([]);
   });
 
+  it('ranks keyword matches with BM25: a rare word beats a repeated common one', async () => {
+    const files = {
+      'a.txt': 'error error error error',
+      'b.txt': 'zebra',
+      'c.txt': 'error',
+      'd.txt': 'error',
+    };
+    for (const [name, text] of Object.entries(files)) await writeFile(path.join(dir, name), text);
+    await unlink(path.join(dir, 'kettle.md'));
+    await unlink(path.join(dir, 'garden.txt'));
+    await ingest(dir, deps());
+
+    const results = await retrieveKeyword(pool, 'error zebra', 5);
+    expect(results.map((r) => path.basename(r.path))).toEqual(['b.txt', 'a.txt', 'c.txt', 'd.txt']);
+    expect(results.map((r) => r.keywordRank)).toEqual([1, 2, 3, 4]);
+  });
+
   it('fuses vector and keyword results, recording each rank', async () => {
     await ingest(dir, deps());
 
@@ -114,6 +132,68 @@ describe.skipIf(!databaseUrl)('pipeline (Postgres + pgvector)', () => {
     expect(results[0]).toMatchObject({ vectorRank: 1, keywordRank: 1 });
     expect(results[1]!.keywordRank).toBeUndefined();
     expect(results[0]!.score).toBeGreaterThan(results[1]!.score);
+  });
+
+  it('retrieves through every mode, recording ranks, and skips embedding for keyword', async () => {
+    await ingest(dir, deps());
+    const question = 'what does kettle error E4 mean';
+    const models = fakeEmbedder;
+
+    const vector = await retrieveFor(question, { pool, models }, { topK: 2, mode: 'vector' });
+    expect(vector.map((c) => c.vectorRank)).toEqual([1, 2]);
+    expect(vector[0]!.path.endsWith('/kettle.md')).toBe(true);
+
+    const hybrid = await retrieveFor(question, { pool, models }, { topK: 2, mode: 'hybrid' });
+    expect(hybrid[0]).toMatchObject({ vectorRank: 1, keywordRank: 1 });
+
+    const noEmbedder: Embedder = {
+      embed: () => Promise.reject(new Error('keyword mode must not embed')),
+    };
+    const keyword = await retrieveFor(
+      question,
+      { pool, models: noEmbedder },
+      { topK: 2, mode: 'keyword' },
+    );
+    expect(keyword).toHaveLength(1);
+    expect(keyword[0]).toMatchObject({ keywordRank: 1 });
+    expect(keyword[0]!.path.endsWith('/kettle.md')).toBe(true);
+  });
+
+  it('shows progress while working and clears it before the answer streams', async () => {
+    await ingest(dir, deps());
+    const events: string[] = [];
+    const status = {
+      show: (text: string) => events.push(`show: ${text}`),
+      clear: () => events.push('clear'),
+    };
+    const models = {
+      ...fakeEmbedder,
+      async *streamChat() {
+        yield 'Dry';
+        yield ' [1]';
+      },
+    } as unknown as LocalModels;
+    let out = '';
+
+    await ask(
+      'error E4',
+      { pool, models },
+      { topK: 1, mode: 'keyword' },
+      (text) => {
+        events.push('write');
+        out += text;
+      },
+      status,
+    );
+
+    expect(events.slice(0, 5)).toEqual([
+      'show: Searching (keyword)…',
+      'clear',
+      'show: Found 1 passage · generating the answer (the first one can take a while)…',
+      'clear',
+      'write',
+    ]);
+    expect(out).toMatch(/^Dry \[1\]\n\nSources:\n {2}\[1\] .*kettle\.md/);
   });
 
   it('upgrades a database created before keyword search, keeping its documents', async () => {

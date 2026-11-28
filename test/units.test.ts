@@ -3,6 +3,7 @@ import { DEFAULTS, loadConfig, redactUrl } from '../src/config.js';
 import { HearthyError, isConnectionRefused } from '../src/errors.js';
 import { displayPath, normaliseDriveLetter, toDocumentPath } from '../src/ingest/loader.js';
 import { embedPrefix, hasModel } from '../src/llm/ollama.js';
+import { describeMatch, terminalStatus } from '../src/rag/ask.js';
 import { buildMessages, citedPassages, SYSTEM_PROMPT } from '../src/rag/prompt.js';
 import {
   candidateCount,
@@ -27,6 +28,64 @@ describe('loadConfig', () => {
     expect(() => loadConfig({ TOP_K: 'many' })).toThrow(HearthyError);
     expect(() => loadConfig({ TOP_K: '0' })).toThrow(HearthyError);
     expect(() => loadConfig({ CHUNK_SIZE: '100', CHUNK_OVERLAP: '100' })).toThrow(HearthyError);
+  });
+
+  it('reads the retrieval mode, defaulting to hybrid', () => {
+    expect(loadConfig({}).retrievalMode).toBe('hybrid');
+    expect(loadConfig({ RETRIEVAL_MODE: 'vector' }).retrievalMode).toBe('vector');
+    expect(loadConfig({ RETRIEVAL_MODE: 'hybrid' }).retrievalMode).toBe('hybrid');
+    expect(() => loadConfig({ RETRIEVAL_MODE: 'fuzzy' })).toThrow(/vector, keyword, hybrid/);
+  });
+
+  it('reads the keyword weight, defaulting to 2', () => {
+    expect(loadConfig({}).keywordWeight).toBe(2);
+    expect(loadConfig({ KEYWORD_WEIGHT: '0.5' }).keywordWeight).toBe(0.5);
+    expect(() => loadConfig({ KEYWORD_WEIGHT: '-1' })).toThrow(HearthyError);
+    expect(() => loadConfig({ KEYWORD_WEIGHT: 'abc' })).toThrow(HearthyError);
+  });
+});
+
+describe('terminalStatus', () => {
+  const fakeStream = (isTTY: boolean) => {
+    const written: string[] = [];
+    const stream = { isTTY, write: (text: string) => written.push(text) };
+    return { stream: stream as unknown as NodeJS.WriteStream, written };
+  };
+
+  it('replaces and erases its line in a terminal', () => {
+    const { stream, written } = fakeStream(true);
+    const status = terminalStatus(stream);
+    status.show('Searching…');
+    status.show('Generating…');
+    status.clear();
+    status.clear(); // nothing left to erase
+    expect(written).toEqual(['Searching…', '\r\x1b[2K', 'Generating…', '\r\x1b[2K']);
+  });
+
+  it('stays silent when stderr is not a terminal', () => {
+    const { stream, written } = fakeStream(false);
+    const status = terminalStatus(stream);
+    status.show('Searching…');
+    status.clear();
+    expect(written).toEqual([]);
+  });
+});
+
+describe('describeMatch', () => {
+  const chunk = { id: 1, path: 'a.md', ord: 0, content: 'x', score: 0.0328 };
+
+  it('shows the score for vector search and ranks for the others', () => {
+    expect(describeMatch({ ...chunk, score: 0.7123, vectorRank: 1 }, 'vector')).toBe('score 0.712');
+    expect(describeMatch({ ...chunk, keywordRank: 2 }, 'keyword')).toBe('keyword #2');
+    expect(describeMatch({ ...chunk, vectorRank: 6, keywordRank: 1 }, 'hybrid')).toBe(
+      'rrf 0.0328 · vector #6 · keyword #1',
+    );
+  });
+
+  it('marks a list the chunk was missing from', () => {
+    expect(describeMatch({ ...chunk, vectorRank: 3 }, 'hybrid')).toBe(
+      'rrf 0.0328 · vector #3 · keyword —',
+    );
   });
 });
 
@@ -153,6 +212,16 @@ describe('fuseRrf', () => {
     score: 0.5,
   });
   const ids = (chunks: RetrievedChunk[]) => chunks.map((chunk) => chunk.id);
+
+  it('weights a list: a lower keyword weight lets vector rank 2 beat keyword rank 1', () => {
+    const lists = (weight: number) => [
+      { name: 'vector' as const, chunks: [c(1), c(2)] },
+      { name: 'keyword' as const, chunks: [c(3)], weight },
+    ];
+    expect(ids(fuseRrf(lists(1), 3))).toEqual([1, 3, 2]);
+    expect(ids(fuseRrf(lists(0.5), 3))).toEqual([1, 2, 3]);
+    expect(fuseRrf(lists(0.5), 3)[2]!.score).toBeCloseTo(0.5 / (RRF_K + 1));
+  });
 
   it('ranks a chunk found by both retrievers above chunks found by one', () => {
     const fused = fuseRrf(
