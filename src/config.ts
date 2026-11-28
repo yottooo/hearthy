@@ -1,4 +1,5 @@
 import { HearthyError } from './errors.js';
+import { isRetrievalMode, RETRIEVAL_MODES, type RetrievalMode } from './rag/retrieve.js';
 
 export interface Config {
   databaseUrl: string;
@@ -8,6 +9,10 @@ export interface Config {
   embedDim: number;
   numCtx: number;
   topK: number;
+  /** Default retriever for ask and eval; --mode overrides it. */
+  retrievalMode: RetrievalMode;
+  /** Weight of the keyword list in hybrid fusion; 1 trusts it as much as vector search. */
+  keywordWeight: number;
   chunkSize: number;
   chunkOverlap: number;
 }
@@ -20,6 +25,8 @@ export const DEFAULTS: Config = {
   embedDim: 768,
   numCtx: 8192,
   topK: 5,
+  retrievalMode: 'hybrid',
+  keywordWeight: 2,
   chunkSize: 1000,
   chunkOverlap: 150,
 };
@@ -33,6 +40,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     embedDim: positiveInt(env, 'EMBED_DIM', DEFAULTS.embedDim),
     numCtx: positiveInt(env, 'NUM_CTX', DEFAULTS.numCtx),
     topK: positiveInt(env, 'TOP_K', DEFAULTS.topK),
+    retrievalMode: retrievalMode(env.RETRIEVAL_MODE),
+    keywordWeight: nonNegativeNumber(env, 'KEYWORD_WEIGHT', DEFAULTS.keywordWeight),
     chunkSize: positiveInt(env, 'CHUNK_SIZE', DEFAULTS.chunkSize),
     chunkOverlap: positiveInt(env, 'CHUNK_OVERLAP', DEFAULTS.chunkOverlap, { allowZero: true }),
   };
@@ -41,6 +50,24 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     throw new HearthyError('CHUNK_OVERLAP must be smaller than CHUNK_SIZE.');
   }
   return config;
+}
+
+function retrievalMode(raw: string | undefined): RetrievalMode {
+  if (raw === undefined || raw === '') return DEFAULTS.retrievalMode;
+  if (!isRetrievalMode(raw)) {
+    throw new HearthyError(`RETRIEVAL_MODE must be one of: ${RETRIEVAL_MODES.join(', ')}.`);
+  }
+  return raw;
+}
+
+function nonNegativeNumber(env: NodeJS.ProcessEnv, name: string, fallback: number): number {
+  const raw = env[name];
+  if (raw === undefined || raw === '') return fallback;
+  const value = Number(raw);
+  if (!Number.isFinite(value) || value < 0) {
+    throw new HearthyError(`${name} must be a number of 0 or more.`);
+  }
+  return value;
 }
 
 function positiveInt(

@@ -4,12 +4,14 @@ import { ingest } from '../ingest/ingest.js';
 import { displayPath } from '../ingest/loader.js';
 import { LocalModels } from '../llm/ollama.js';
 import { generateAnswer, retrieveFor } from '../rag/ask.js';
+import type { RetrievalMode } from '../rag/retrieve.js';
 import type { EvalCase, EvalDataset } from './dataset.js';
 import { judgeFaithfulness, type Verdict } from './judge.js';
 import { type AnswerScore, type RetrievalScore, scoreAnswer, scoreRetrieval } from './scoring.js';
 
 export interface EvalOptions {
   topK: number;
+  mode: RetrievalMode;
   /** Generate each answer this many times; small models are not perfectly consistent. */
   repeat: number;
   /** Score retrieval only. Fast, and needs just the embedding model. */
@@ -32,7 +34,13 @@ export interface CaseResult {
   category: string;
   question: string;
   expect: EvalCase['expect'];
-  retrieved: { path: string; ord: number; score: number }[];
+  retrieved: {
+    path: string;
+    ord: number;
+    score: number;
+    vectorRank?: number;
+    keywordRank?: number;
+  }[];
   retrieval: RetrievalScore | null;
   runs: RunResult[];
 }
@@ -44,6 +52,8 @@ export interface EvalReport {
     chatModel: string;
     embedModel: string;
     judgeModel: string | null;
+    retrievalMode: RetrievalMode;
+    keywordWeight: number;
     topK: number;
     chunkSize: number;
     chunkOverlap: number;
@@ -97,14 +107,18 @@ export async function runEval(
     );
   }
   write(
-    `Running ${cases.length} cases · ${config.chatModel} · ${config.embedModel} · top-${options.topK}` +
+    `Running ${cases.length} cases · ${config.chatModel} · ${config.embedModel} · top-${options.topK} · ${options.mode}` +
+      (options.mode === 'hybrid' ? ` ×${config.keywordWeight}` : '') +
       (options.repeat > 1 ? ` · ${options.repeat} runs each` : '') +
       '\n',
   );
 
   const results: CaseResult[] = [];
   for (const c of cases) {
-    const chunks = await retrieveFor(c.question, deps, options.topK);
+    const chunks = await retrieveFor(c.question, deps, {
+      ...options,
+      keywordWeight: config.keywordWeight,
+    });
     const retrieval = scoreRetrieval(c, chunks);
     const runs: RunResult[] = [];
 
@@ -128,7 +142,13 @@ export async function runEval(
       category: c.category,
       question: c.question,
       expect: c.expect,
-      retrieved: chunks.map(({ path, ord, score }) => ({ path, ord, score })),
+      retrieved: chunks.map(({ path, ord, score, vectorRank, keywordRank }) => ({
+        path,
+        ord,
+        score,
+        vectorRank,
+        keywordRank,
+      })),
       retrieval,
       runs,
     };
@@ -196,6 +216,8 @@ function buildReport(
       chatModel: config.chatModel,
       embedModel: config.embedModel,
       judgeModel: options.judgeModel,
+      retrievalMode: options.mode,
+      keywordWeight: config.keywordWeight,
       topK: options.topK,
       chunkSize: config.chunkSize,
       chunkOverlap: config.chunkOverlap,
