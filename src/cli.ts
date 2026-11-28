@@ -13,6 +13,7 @@ import { ingest } from './ingest/ingest.js';
 import { displayPath } from './ingest/loader.js';
 import { LocalModels } from './llm/ollama.js';
 import { ask } from './rag/ask.js';
+import { isRetrievalMode, RETRIEVAL_MODES, type RetrievalMode } from './rag/retrieve.js';
 import { printStatus } from './status.js';
 
 if (existsSync('.env')) process.loadEnvFile('.env');
@@ -68,14 +69,20 @@ program
   .description('ask a question; the answer cites the passages it used')
   .argument('<question...>', 'your question (quotes optional)')
   .option('-k, --top-k <n>', 'number of passages to retrieve', positiveInt)
+  .option('-m, --mode <mode>', 'retrieval: vector | keyword | hybrid', retrievalMode)
   .option('-c, --show-context', 'print the retrieved passages before the answer')
-  .action((words: string[], opts: { topK?: number; showContext?: boolean }) =>
+  .action((words: string[], opts: { topK?: number; mode?: RetrievalMode; showContext?: boolean }) =>
     withDatabase(async (pool, config) => {
       await assertSchema(pool, config);
       await ask(
         words.join(' '),
         { pool, models: new LocalModels(config) },
-        { topK: opts.topK ?? config.topK, showContext: opts.showContext },
+        {
+          topK: opts.topK ?? config.topK,
+          mode: opts.mode ?? config.retrievalMode,
+          keywordWeight: config.keywordWeight,
+          showContext: opts.showContext,
+        },
       );
     }),
   );
@@ -85,6 +92,7 @@ program
   .description('score retrieval and answers against a dataset of questions with known answers')
   .argument('[dataset]', 'eval dataset (JSON)', 'evals/examples.json')
   .option('-k, --top-k <n>', 'number of passages to retrieve', positiveInt)
+  .option('-m, --mode <mode>', 'retrieval: vector | keyword | hybrid', retrievalMode)
   .option('-r, --repeat <n>', 'generate each answer n times to measure consistency', positiveInt, 1)
   .option('--retrieval-only', 'skip answer generation (fast, needs only the embedding model)')
   .option('--judge [model]', 'also grade faithfulness with an LLM judge (default: CHAT_MODEL)')
@@ -94,6 +102,7 @@ program
       datasetPath: string,
       opts: {
         topK?: number;
+        mode?: RetrievalMode;
         repeat: number;
         retrievalOnly?: boolean;
         judge?: boolean | string;
@@ -108,6 +117,7 @@ program
           { pool, models: new LocalModels(config), config },
           {
             topK: opts.topK ?? config.topK,
+            mode: opts.mode ?? config.retrievalMode,
             repeat: opts.repeat,
             retrievalOnly: opts.retrievalOnly ?? false,
             judgeModel:
@@ -123,7 +133,11 @@ program
         // Saved reports make it easy to compare models, chunk sizes or prompt changes over time.
         const stamp = report.createdAt.replace(/[:.]/g, '-');
         const model = report.settings.chatModel.replace(/[^\w.-]+/g, '_');
-        const file = path.join('evals', 'results', `${stamp}-${model}.json`);
+        const file = path.join(
+          'evals',
+          'results',
+          `${stamp}-${model}-${report.settings.retrievalMode}.json`,
+        );
         await mkdir(path.dirname(file), { recursive: true });
         await writeFile(file, JSON.stringify(report, null, 2));
         console.log(`\nFull report: ${file.replaceAll('\\', '/')}`);
@@ -161,6 +175,13 @@ function positiveInt(value: string): number {
   const n = Number(value);
   if (!Number.isInteger(n) || n < 1) throw new InvalidArgumentError('must be a positive integer');
   return n;
+}
+
+function retrievalMode(value: string): RetrievalMode {
+  if (!isRetrievalMode(value)) {
+    throw new InvalidArgumentError(`must be one of: ${RETRIEVAL_MODES.join(', ')}`);
+  }
+  return value;
 }
 
 async function withDatabase(fn: (pool: Pool, config: Config) => Promise<void>): Promise<void> {

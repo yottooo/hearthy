@@ -34,17 +34,21 @@ Real output from `llama3.1:8b` on an RTX 3070, using the [example documents](to-
 
 ## At a glance
 
-|                 |                                                                                    |
-| --------------- | ---------------------------------------------------------------------------------- |
-| **Stack**       | TypeScript (strict), Node 24, Postgres + pgvector, Ollama, Vitest, GitHub Actions  |
-| **Models**      | `llama3.1:8b` for answers, `nomic-embed-text` for embeddings, both on one 8 GB GPU |
-| **Quality**     | 100% retrieval hit rate, 90% of answers pass, 100% faithful ([results](#results))  |
-| **Tests**       | Unit tests, plus integration tests against a real pgvector database in CI          |
-| **In progress** | Hybrid search: vector + full-text search, fused with Reciprocal Rank Fusion        |
+|             |                                                                                    |
+| ----------- | ---------------------------------------------------------------------------------- |
+| **Stack**   | TypeScript (strict), Node 24, Postgres + pgvector, Ollama, Vitest, GitHub Actions  |
+| **Models**  | `llama3.1:8b` for answers, `nomic-embed-text` for embeddings, both on one 8 GB GPU |
+| **Quality** | 100% retrieval hit rate, 90% of answers pass, 100% faithful ([results](#results))  |
+| **Tests**   | Unit tests, plus integration tests against a real pgvector database in CI          |
+| **Search**  | Hybrid: pgvector + BM25 written in SQL, fused with weighted RRF; MRR 0.87 → 0.96   |
 
 ## Engineering highlights
 
-- **Measured, not guessed.** A built-in eval harness (`hearthy eval`) runs 20 questions with known
+- **Hybrid search, chosen by measurement.** Vector search finds paraphrases and keyword search finds
+  exact codes and names. Keyword search is BM25 written in SQL on Postgres full-text search, and
+  the two lists are merged with weighted Reciprocal Rank Fusion. The default was picked by an eval
+  comparison, not by intuition. → [Hybrid search](#hybrid-search)
+- **Measured, not guessed.** A built-in eval harness (`hearthy eval`) runs 28 questions with known
   answers through the real pipeline. It scores **retrieval** (hit rate, MRR) and **answers** (facts
   present, evidence cited, refusal when the answer is missing) separately, so every failure points
   to the stage that caused it. → [src/eval/](src/eval)
@@ -78,9 +82,13 @@ flowchart LR
 
   subgraph Ask["hearthy ask &quot;...&quot;"]
     Q["question"] --> E2["nomic-embed-text"]
-    E2 --> R["top-k cosine search"]
+    E2 --> R["cosine search<br/>(HNSW)"]
+    Q --> K["BM25 keyword search<br/>(GIN)"]
     DB --> R
-    R --> P["prompt: rules +<br/>numbered passages"]
+    DB --> K
+    R --> F2["weighted RRF<br/>top-k"]
+    K --> F2
+    F2 --> P["prompt: rules +<br/>numbered passages"]
     P --> L["llama3.1:8b<br/>(Ollama, GPU)"]
     L --> A["streamed answer<br/>with [n] citations"]
   end
@@ -89,8 +97,9 @@ flowchart LR
 1. **Ingest:** files are split into chunks that never cross a markdown heading, so each chunk stays
    about one topic. Chunks are embedded in batches and stored together with a full-text index that
    Postgres maintains itself.
-2. **Retrieve:** the question is embedded with the same model, and pgvector returns the closest
-   chunks by cosine similarity.
+2. **Retrieve:** two searches run in parallel. pgvector returns the chunks closest in meaning
+   (cosine similarity), and BM25 full-text search returns the chunks sharing the question's rarest
+   words. Reciprocal Rank Fusion merges the two ranked lists into the top k.
 3. **Generate:** the chunks go to the chat model as numbered passages, with instructions to answer
    only from them, cite them, and say so when the answer isn't there. The answer streams to the
    terminal.
@@ -109,14 +118,15 @@ When a case fails, the output names the stage: a **retrieval miss** (the answer 
 or **generation** (it was found, then fumbled). That tells you whether to tune chunking and
 retrieval, or the prompt and model.
 
-The bundled dataset has 20 cases in six categories: `lookup`, `paraphrase`, `multi-part`,
-`cross-section`, `false-premise` and `unanswerable`. Each run saves a JSON report to
+The bundled dataset has 28 cases in seven categories: `lookup`, `paraphrase`, `multi-part`,
+`cross-section`, `false-premise`, `unanswerable` and `exact-term` (codes, names, amounts). Each run saves a JSON report to
 `evals/results/`, so you can compare models, chunk sizes and prompt changes over time.
 
 ### Results
 
-`llama3.1:8b` + `nomic-embed-text`, top-5, bundled dataset, one run per case, measured on
-27 Nov 2026:
+`llama3.1:8b` + `nomic-embed-text`, top-5, one run per case, measured on 27 Nov 2026 with vector
+search on the first 20 cases. For retrieval with hybrid search on all 28 cases, see
+[Hybrid search](#hybrid-search). Answers haven't been re-measured with hybrid search yet.
 
 | Metric               | Result |
 | -------------------- | ------ |
@@ -156,38 +166,63 @@ match, and a group matches if any of its alternatives appears in the answer. Use
 
 </details>
 
-## Hybrid search (in progress)
+## Hybrid search
 
 Embeddings capture meaning, so they handle paraphrases well ("no water in the kettle" finds "dry-boil
 protection"). They are weak on **exact tokens**: error codes, article and case numbers, IDs, names.
-Keyword search is the opposite. Hybrid search runs both and merges the results.
+Keyword search is the opposite. Hybrid search runs both and merges the results. It is the default.
 
-**Built and tested:**
+**How it's built:**
 
 - **Keyword index:** a generated `tsvector` column with a GIN index. Postgres keeps it in step with
   the text, so the ingest code didn't change, and existing databases are upgraded by `hearthy init`.
-- **Keyword retrieval:** the question's words are ORed together and ranked with `ts_rank_cd`. Only
-  letters and digits are kept, so user input can't inject query operators.
-- **Reciprocal Rank Fusion:** cosine similarity and `ts_rank_cd` are on different scales, so their
-  scores can't be added. RRF uses only each chunk's rank in each list, `score = Σ 1 / (60 + rank)`,
-  so a chunk that both retrievers rank well comes first.
+- **BM25 in SQL:** Postgres's built-in `ts_rank` has no IDF, so a common word ("error", in 27 of 148
+  chunks) counted as much as a rare one ("e5", in 1). Hearthy ranks keyword matches with BM25
+  instead:
+  - IDF from per-word document counts, looked up through the GIN index;
+  - term-frequency saturation (`k1 = 1.2`);
+  - length normalisation (`b = 0.75`).
 
-**Next:** a `--mode vector|keyword|hybrid` option on `ask` and `eval`, then an eval comparison to
-choose the default.
+  There's no extra table to keep in sync. → [src/rag/retrieve.ts](src/rag/retrieve.ts)
 
-Early spot checks on the example library (148 chunks in 5 files), showing where the chunk with the
-answer ranks:
+- **Weighted Reciprocal Rank Fusion:** cosine similarity and BM25 are on different scales, so their
+  scores can't be added. RRF uses only ranks, `score = Σ weight / (60 + rank)`, so a chunk that both
+  lists rank well comes first.
+- **One retrieval path:** `ask` and `eval` share one function, so the eval measures exactly what
+  users get. `--mode vector|keyword|hybrid` switches the retriever.
+  - `ask -c` shows why each passage was picked: `rrf 0.0487 · vector #3 · keyword #1`.
+  - Keyword mode needs no model call at all.
 
-| Question                          | Vector search           | Hybrid search |
-| --------------------------------- | ----------------------- | ------------- |
-| `E5`                              | 6 (missed by the top 5) | **1**         |
-| `Mira Petrova`                    | 1                       | 1             |
-| `My kettle has no water in it...` | **1**                   | 2             |
+### How the default was chosen
 
-Hybrid search fixes exact-token lookups but can hurt a paraphrase. Postgres ranking has no IDF
-(unlike BM25), so a common word like "error" pulls an unrelated chunk into the top 5. That is why
-hybrid isn't the default yet. The eval harness will decide, and weighting the keyword list lower
-is the first thing to try.
+Retrieval-only eval, 24 answerable cases, top-5, 148 chunks. Numbers are hit rate and MRR, overall
+and for the 8 `exact-term` cases.
+
+| Mode                                         | Overall           | `exact-term`    |
+| -------------------------------------------- | ----------------- | --------------- |
+| Vector                                       | 22/24 · 0.868     | 6/8 · 0.688     |
+| Keyword, `ts_rank`                           | 23/24 · 0.837     | 8/8 · 0.917     |
+| Keyword, BM25                                | 24/24 · 0.938     | 8/8 · **1.000** |
+| Hybrid, BM25, keyword weight 1               | 24/24 · 0.938     | 8/8 · 0.875     |
+| **Hybrid, BM25, keyword weight 2** (default) | **24/24 · 0.958** | 8/8 · 0.938     |
+
+1. **The first comparison was unfair.** The original 20 cases had no exact-term questions, and on
+   them vector search won (MRR 0.96 vs 0.91 for hybrid). Adding 8 short exact-term queries (`E5?`,
+   `Pager app`, `600 EUR`) showed what vector search misses: two of them weren't in its top 5 at all.
+2. **BM25 fixed keyword ranking:** keyword MRR rose from 0.84 to 0.94.
+3. **Weight sweep:** keyword weights of 0.25, 0.5, 0.75, 1, 1.5, 2 and 3. Below 1, hybrid scored
+   worse; it peaked at 2, and 3 scored the same. So the default is 2.
+4. **The decision rule was fixed before the numbers came in.** Hybrid becomes the default only if
+   it matches vector on hit rate and MRR, and beats it on `exact-term`. It does all three.
+
+**Caveats:**
+
+- The weight was chosen on the same 28 cases it is measured on, and 28 cases is a small set.
+- One case got worse: the paraphrase `no-water` moved from rank 1 to rank 2. Four improved.
+- Keyword search alone does best on `exact-term`, so a query-type router could beat a fixed
+  weight.
+
+**Try it:** `hearthy ask -c "What does E5 mean?"`, then add `--mode vector` to compare.
 
 ## Lessons from measuring it
 
@@ -196,10 +231,16 @@ is the first thing to try.
   and documents were keyed by their exact path, so each file had been ingested twice. Every top-5 held
   only about 3 unique passages. The fix normalises the key, and `hearthy init` merges existing
   duplicates. Re-measured afterwards: MRR 0.95 → 0.96, faithfulness 95% → 100%.
-- **Retrieval sets the ceiling.** In the `E5` example above, the answer was not in the top 5 at all,
-  so no prompt or model could have answered correctly. This is why retrieval is scored separately.
-- **Known gaps:** a correct answer sometimes cites the wrong passage; keyword ranking has no IDF; the
-  full-text configuration is English-only; only `.md` and `.txt` files are supported so far.
+- **Fix the measurement before tuning the system.** On a dataset without exact-term questions,
+  hybrid search looked worse than vector search. With them, it was clearly better. See
+  [How the default was chosen](#how-the-default-was-chosen).
+- **Retrieval sets the ceiling.** With vector search, the answer to `E5?` was not in the top 5 at
+  all, so no prompt or model could have answered it. This is why retrieval is scored separately.
+- **Known gaps:**
+  - A correct answer sometimes cites the wrong passage.
+  - Answers haven't been re-measured with hybrid search yet.
+  - The full-text configuration is English-only.
+  - Only `.md` and `.txt` files are supported so far.
 
 ## Quickstart
 
@@ -238,6 +279,7 @@ by retrieving them. Then point Hearthy at your own folders. Without `npm link`, 
 | `hearthy ingest <path>`     | Adds a file or folder of `.md`/`.txt` files. Skips `node_modules`, `.git`, etc.                   |
 | `hearthy ask <question>`    | Answers from your documents. `-k <n>` sets how many passages to retrieve.                         |
 | `hearthy ask -c <question>` | Also prints the retrieved passages and their similarity scores (for debugging).                   |
+| `hearthy ask -m <mode> ...` | Retrieval mode: `hybrid` (default), `vector` or `keyword`. `eval` takes `-m` too.                 |
 | `hearthy eval [dataset]`    | Scores retrieval and answers against questions with known answers. See [Evaluation](#evaluation). |
 | `hearthy status`            | Checks Postgres, the schema, Ollama and the models, and tells you how to fix them.                |
 | `hearthy reset --yes`       | Deletes all ingested documents and the schema.                                                    |
@@ -247,17 +289,19 @@ by retrieving them. Then point Hearthy at your own folders. Without `npm link`, 
 
 All settings are optional and read from `.env` (see [.env.example](.env.example)).
 
-| Variable        | Default                                             | Notes                                           |
-| --------------- | --------------------------------------------------- | ----------------------------------------------- |
-| `DATABASE_URL`  | `postgres://hearthy:hearthy@localhost:5433/hearthy` | Matches `docker-compose.yml`                    |
-| `OLLAMA_URL`    | `http://127.0.0.1:11434`                            |                                                 |
-| `CHAT_MODEL`    | `llama3.1:8b`                                       | See [Hardware](#hardware)                       |
-| `EMBED_MODEL`   | `nomic-embed-text`                                  | Changing it requires `reset` and re-ingest      |
-| `EMBED_DIM`     | `768`                                               | Must match the embedding model                  |
-| `NUM_CTX`       | `8192`                                              | Chat context window in tokens                   |
-| `TOP_K`         | `5`                                                 | Passages per question                           |
-| `CHUNK_SIZE`    | `1000`                                              | Max characters per chunk                        |
-| `CHUNK_OVERLAP` | `150`                                               | Characters repeated between neighbouring chunks |
+| Variable         | Default                                             | Notes                                               |
+| ---------------- | --------------------------------------------------- | --------------------------------------------------- |
+| `DATABASE_URL`   | `postgres://hearthy:hearthy@localhost:5433/hearthy` | Matches `docker-compose.yml`                        |
+| `OLLAMA_URL`     | `http://127.0.0.1:11434`                            |                                                     |
+| `CHAT_MODEL`     | `llama3.1:8b`                                       | See [Hardware](#hardware)                           |
+| `EMBED_MODEL`    | `nomic-embed-text`                                  | Changing it requires `reset` and re-ingest          |
+| `EMBED_DIM`      | `768`                                               | Must match the embedding model                      |
+| `NUM_CTX`        | `8192`                                              | Chat context window in tokens                       |
+| `TOP_K`          | `5`                                                 | Passages per question                               |
+| `RETRIEVAL_MODE` | `hybrid`                                            | `hybrid`, `vector` or `keyword`; `--mode` overrides |
+| `KEYWORD_WEIGHT` | `2`                                                 | Keyword list's weight in hybrid fusion              |
+| `CHUNK_SIZE`     | `1000`                                              | Max characters per chunk                            |
+| `CHUNK_OVERLAP`  | `150`                                               | Characters repeated between neighbouring chunks     |
 
 </details>
 
@@ -331,7 +375,9 @@ After pulling a new version, run `hearthy init` once to upgrade the schema.
 - [x] CI with a real pgvector integration test
 - [x] Evaluation harness (`hearthy eval`)
 - [x] Full-text keyword index and Reciprocal Rank Fusion
-- [ ] Hybrid search in `ask` and `eval` (`--mode`), measured against vector search
+- [x] Hybrid search in `ask` and `eval` (`--mode`)
+- [x] BM25 keyword ranking, and the default mode chosen from an eval comparison
+- [ ] Re-measure answers with hybrid search (`hearthy eval --judge`)
 - [ ] Reranking retrieved passages
 - [ ] PDF and DOCX loaders
 - [ ] Follow-up questions (chat mode)

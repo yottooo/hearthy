@@ -161,6 +161,70 @@
       "expect": "answer",
       "evidence": ["Tuesdays are office days"],
       "mustInclude": [["Tuesday"]]
+    },
+    {
+      "id": "e5-code",
+      "category": "exact-term",
+      "question": "E5?",
+      "expect": "answer",
+      "evidence": ["Firmware update failed"],
+      "mustInclude": [["firmware"]]
+    },
+    {
+      "id": "e1-code",
+      "category": "exact-term",
+      "question": "Kettle E1",
+      "expect": "answer",
+      "evidence": ["Temperature sensor fault"],
+      "mustInclude": [["sensor"]]
+    },
+    {
+      "id": "mira-petrova",
+      "category": "exact-term",
+      "question": "Mira Petrova",
+      "expect": "answer",
+      "evidence": ["Head of Engineering, Mira"],
+      "mustInclude": [["Head of Engineering"]]
+    },
+    {
+      "id": "pager-app",
+      "category": "exact-term",
+      "question": "Pager app",
+      "expect": "answer",
+      "evidence": ["page the on-call engineer through the Pager app"],
+      "mustInclude": [["on-call", "page"]]
+    },
+    {
+      "id": "leave-channel",
+      "category": "exact-term",
+      "question": "Leave channel",
+      "expect": "answer",
+      "evidence": ["in the Leave channel"],
+      "mustInclude": [["book", "holiday", "leave"]]
+    },
+    {
+      "id": "march-31",
+      "category": "exact-term",
+      "question": "31 March",
+      "expect": "answer",
+      "evidence": ["expire on 31 March"],
+      "mustInclude": [["roll", "expire"]]
+    },
+    {
+      "id": "eur-600",
+      "category": "exact-term",
+      "question": "600 EUR",
+      "expect": "answer",
+      "evidence": ["600 EUR home-office budget"],
+      "mustInclude": [["home-office", "home office"]]
+    },
+    {
+      "id": "vinegar-ratio",
+      "category": "exact-term",
+      "question": "1:1 vinegar",
+      "expect": "answer",
+      "evidence": ["1:1 mix of water and white vinegar"],
+      "mustInclude": [["descal"]]
     }
   ]
 }
