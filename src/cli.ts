@@ -9,10 +9,12 @@ import { assertSchema, dropSchema, migrate } from './db/migrate.js';
 import { HearthyError } from './errors.js';
 import { loadDataset } from './eval/dataset.js';
 import { runEval } from './eval/run.js';
+import { estimateTokens, extractStructured } from './extract/extract.js';
+import { isSchemaName, type SchemaName, SCHEMAS } from './extract/schemas.js';
 import { ingest } from './ingest/ingest.js';
-import { displayPath } from './ingest/loader.js';
+import { displayPath, findFiles, loadDocument } from './ingest/loader.js';
 import { LocalModels } from './llm/ollama.js';
-import { ask } from './rag/ask.js';
+import { ask, terminalStatus } from './rag/ask.js';
 import { isRetrievalMode, RETRIEVAL_MODES, type RetrievalMode } from './rag/retrieve.js';
 import { printStatus } from './status.js';
 
@@ -40,7 +42,7 @@ program
 
 program
   .command('ingest')
-  .description('add a file or folder of .md/.txt documents; unchanged files are skipped')
+  .description('add a file or folder of .md/.txt/.pdf documents; unchanged files are skipped')
   .argument('<path>', 'file or directory to ingest')
   .action((target: string) =>
     withDatabase(async (pool, config) => {
@@ -49,17 +51,22 @@ program
       const summary = await ingest(
         target,
         { pool, embedder: new LocalModels(config), config },
-        ({ path, status, chunks }) => {
-          const mark = { added: '+', updated: '~', unchanged: '=' }[status];
+        ({ path, status, chunks, reason }) => {
+          const mark = { added: '+', updated: '~', unchanged: '=', skipped: '!' }[status];
           const detail =
-            status === 'unchanged' ? 'unchanged' : `${chunks} chunk${chunks === 1 ? '' : 's'}`;
+            status === 'skipped'
+              ? `skipped: ${reason}`
+              : status === 'unchanged'
+                ? 'unchanged'
+                : `${chunks} chunk${chunks === 1 ? '' : 's'}`;
           console.log(`  ${mark} ${displayPath(path)} (${detail})`);
         },
       );
       const seconds = ((performance.now() - started) / 1000).toFixed(1);
+      const skipped = summary.skipped > 0 ? `${summary.skipped} skipped, ` : '';
       console.log(
         `\n${summary.added} added, ${summary.updated} updated, ${summary.unchanged} unchanged, ` +
-          `${summary.removed} removed · ${summary.chunks} chunks embedded in ${seconds}s`,
+          `${skipped}${summary.removed} removed · ${summary.chunks} chunks embedded in ${seconds}s`,
       );
     }),
   );
@@ -145,6 +152,59 @@ program
   );
 
 program
+  .command('extract')
+  .description('extract structured JSON from one document (.pdf/.md/.txt) using a schema')
+  .argument('<file>', 'document to extract from')
+  .option(
+    '-s, --schema <name>',
+    `schema: ${Object.keys(SCHEMAS).join(' | ')}`,
+    schemaName,
+    'contract',
+  )
+  .option('-o, --out <file>', 'also write the JSON to this file')
+  .action((file: string, opts: { schema: SchemaName; out?: string }) =>
+    run(async () => {
+      const config = loadConfig();
+      // findFiles gives friendly errors for a missing path or an unsupported extension.
+      const [documentPath, ...rest] = await findFiles(file);
+      if (!documentPath || rest.length > 0) {
+        throw new HearthyError('extract takes a single file, not a folder.');
+      }
+      const { text } = await loadDocument(documentPath);
+
+      // Leave room for the instructions and the JSON reply; a document past this would be cut off.
+      const budget = config.numCtx - 2048;
+      const tokens = estimateTokens(text);
+      if (tokens > budget) {
+        throw new HearthyError(
+          `${displayPath(file)} is about ${tokens} tokens, more than fits NUM_CTX=${config.numCtx}. ` +
+            'Raise NUM_CTX (if the model and memory allow) or extract from a shorter document.',
+        );
+      }
+
+      const status = terminalStatus();
+      status.show(`Extracting with ${config.chatModel}…`);
+      const started = performance.now();
+      const result = await extractStructured(text, SCHEMAS[opts.schema], new LocalModels(config));
+      status.clear();
+
+      const json = JSON.stringify(result.data, null, 2);
+      console.log(json);
+      if (opts.out) await writeFile(opts.out, `${json}\n`);
+
+      const seconds = ((performance.now() - started) / 1000).toFixed(1);
+      const tries = result.attempts === 1 ? '1 attempt' : `${result.attempts} attempts`;
+      console.error(`\n${opts.schema} · ${tries} · ${seconds}s`);
+      for (const { field, quote } of result.unverified) {
+        console.error(`  ! evidence for "${field}" not found in the document: "${quote}"`);
+      }
+      if (result.missingEvidence.length > 0) {
+        console.error(`  ? no evidence given for: ${result.missingEvidence.join(', ')}`);
+      }
+    }),
+  );
+
+program
   .command('status')
   .description('check Postgres, Ollama and the configured models')
   .action(() =>
@@ -175,6 +235,13 @@ function positiveInt(value: string): number {
   const n = Number(value);
   if (!Number.isInteger(n) || n < 1) throw new InvalidArgumentError('must be a positive integer');
   return n;
+}
+
+function schemaName(value: string): SchemaName {
+  if (!isSchemaName(value)) {
+    throw new InvalidArgumentError(`must be one of: ${Object.keys(SCHEMAS).join(', ')}`);
+  }
+  return value;
 }
 
 function retrievalMode(value: string): RetrievalMode {

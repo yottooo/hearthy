@@ -224,6 +224,61 @@ and for the 8 `exact-term` cases.
 
 **Try it:** `hearthy ask -c "What does E5 mean?"`, then add `--mode vector` to compare.
 
+## PDFs and structured extraction
+
+`hearthy ingest` reads PDFs, and `hearthy extract` turns one document into typed JSON:
+
+```text
+$ hearthy extract samples/service-agreement.pdf --schema contract
+{
+  "parties": [{ "name": "Brightmoor Analytics Ltd.", "role": "Client" }, …],
+  "effectiveDate": "2025-04-01",
+  "initialTermMonths": 24,
+  "terminationNoticeDays": 90,
+  "governingLaw": "England and Wales",
+  "evidence": [
+    { "field": "terminationNoticeDays",
+      "quote": "Either party may terminate this Agreement for convenience by giving at least ninety (90) days' written notice …" },
+    …
+  ]
+}
+contract · 1 attempt · 5.3s
+  ? no evidence given for: title, parties, autoRenews
+```
+
+**PDF ingest.** [unpdf](https://github.com/unjs/unpdf) (pdf.js) extracts the text page by page.
+Clean-up joins words hyphenated across lines and expands ligatures. Each chunk starts with
+`[page N]`, so answers can cite the page. Change detection hashes the raw bytes, so an unchanged PDF
+is skipped before any extraction. A scanned or unreadable PDF is skipped with a reason, and the
+rest of the folder still ingests.
+
+**Extraction.** One Zod schema per document type ([src/extract/schemas.ts](src/extract/schemas.ts))
+does three jobs:
+
+1. `z.toJSONSchema()` goes to Ollama's `format`, which constrains decoding, so the reply is always
+   well-formed JSON of the right shape.
+2. `safeParse` then checks what a grammar can't, such as real calendar dates and integers. On
+   failure, the Zod error is sent back to the model for one retry.
+3. `z.infer` gives the TypeScript type.
+
+Fields are `nullable`, not optional, so the model has to say "not stated" instead of skipping a key.
+
+**Evidence check.** The schema asks for a verbatim quote per field, and each quote is looked up in
+the document, with case and whitespace ignored. In testing, this caught a paraphrased quote that
+was presented as verbatim. Fields with a value but no quote are listed too. The check proves a
+quote _exists_, not that it _supports_ the value: an earlier run cited the renewal clause for the
+24-month term.
+
+**What the first runs taught.** Every value was right from the start. The quotes were not.
+llama3.1:8b ended a JSON string at the first `"` it copied, which turned
+`(the "Agreement") is made on 3 March 2025` into `(the `. Asking in the prompt didn't help.
+Replacing double quotes in the input with single ones did, so that step is done in code instead of
+by the model.
+
+**Not handled yet:** OCR for scanned PDFs, repeated headers and footers (`Page 3 of 3` ends up in
+chunks), multi-column layouts, and documents longer than `NUM_CTX` (`extract` refuses them instead
+of reading them only in part).
+
 ## Lessons from measuring it
 
 - **A data bug that hid in the metrics.** While comparing retrievers, every result showed up twice.
@@ -240,7 +295,7 @@ and for the 8 `exact-term` cases.
   - A correct answer sometimes cites the wrong passage.
   - Answers haven't been re-measured with hybrid search yet.
   - The full-text configuration is English-only.
-  - Only `.md` and `.txt` files are supported so far.
+  - PDFs need a text layer (no OCR), and DOCX is not supported yet.
 
 ## Quickstart
 
@@ -273,16 +328,17 @@ by retrieving them. Then point Hearthy at your own folders. Without `npm link`, 
 
 ## Commands
 
-| Command                     | What it does                                                                                      |
-| --------------------------- | ------------------------------------------------------------------------------------------------- |
-| `hearthy init`              | Creates the schema, or upgrades an older one in place. Safe to re-run.                            |
-| `hearthy ingest <path>`     | Adds a file or folder of `.md`/`.txt` files. Skips `node_modules`, `.git`, etc.                   |
-| `hearthy ask <question>`    | Answers from your documents. `-k <n>` sets how many passages to retrieve.                         |
-| `hearthy ask -c <question>` | Also prints the retrieved passages and their similarity scores (for debugging).                   |
-| `hearthy ask -m <mode> ...` | Retrieval mode: `hybrid` (default), `vector` or `keyword`. `eval` takes `-m` too.                 |
-| `hearthy eval [dataset]`    | Scores retrieval and answers against questions with known answers. See [Evaluation](#evaluation). |
-| `hearthy status`            | Checks Postgres, the schema, Ollama and the models, and tells you how to fix them.                |
-| `hearthy reset --yes`       | Deletes all ingested documents and the schema.                                                    |
+| Command                     | What it does                                                                                                             |
+| --------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
+| `hearthy init`              | Creates the schema, or upgrades an older one in place. Safe to re-run.                                                   |
+| `hearthy ingest <path>`     | Adds a file or folder of `.md`/`.txt`/`.pdf` files. Skips `node_modules`, `.git`, etc.                                   |
+| `hearthy extract <file>`    | Extracts JSON with a schema (`-s contract` or `-s invoice`), `-o` saves it. See [PDFs](#pdfs-and-structured-extraction). |
+| `hearthy ask <question>`    | Answers from your documents. `-k <n>` sets how many passages to retrieve.                                                |
+| `hearthy ask -c <question>` | Also prints the retrieved passages and their similarity scores (for debugging).                                          |
+| `hearthy ask -m <mode> ...` | Retrieval mode: `hybrid` (default), `vector` or `keyword`. `eval` takes `-m` too.                                        |
+| `hearthy eval [dataset]`    | Scores retrieval and answers against questions with known answers. See [Evaluation](#evaluation).                        |
+| `hearthy status`            | Checks Postgres, the schema, Ollama and the models, and tells you how to fix them.                                       |
+| `hearthy reset --yes`       | Deletes all ingested documents and the schema.                                                                           |
 
 <details>
 <summary><b>Configuration</b></summary>
@@ -341,13 +397,15 @@ src/
 ├─ config.ts          .env → typed, validated config
 ├─ status.ts          health checks for `hearthy status`
 ├─ db/                connection + schema migration
-├─ ingest/            file discovery, chunking, ingest pipeline
+├─ ingest/            file discovery, PDF text extraction, chunking, ingest pipeline
+├─ extract/           Zod schemas and schema-guided extraction for `extract`
 ├─ llm/ollama.ts      embeddings + streaming chat via Ollama
 ├─ rag/               retrieval (vector, keyword, RRF fusion), prompt building, `ask`
 └─ eval/              dataset loading, scoring, LLM judge, `eval`
 test/                 unit tests + pgvector integration tests
 evals/                eval dataset (questions with known answers)
 to-ingest/            sample documents to try it on
+samples/              a sample contract PDF for `ingest` and `extract`
 ```
 
 ## Development
@@ -379,7 +437,9 @@ After pulling a new version, run `hearthy init` once to upgrade the schema.
 - [x] BM25 keyword ranking, and the default mode chosen from an eval comparison
 - [ ] Re-measure answers with hybrid search (`hearthy eval --judge`)
 - [ ] Reranking retrieved passages
-- [ ] PDF and DOCX loaders
+- [x] PDF loader with page-numbered chunks
+- [x] Schema-guided extraction (`hearthy extract`) with an evidence check
+- [ ] DOCX loader, OCR for scanned PDFs
 - [ ] Follow-up questions (chat mode)
 - [ ] `ingest --watch`
 - [ ] Ollama in Docker Compose with a GPU profile
