@@ -3,21 +3,25 @@ import { toSql } from 'pgvector';
 import type { Config } from '../config.js';
 import type { Pool } from '../db/client.js';
 import type { Embedder } from '../llm/ollama.js';
-import { chunkText } from './chunker.js';
-import { findFiles, loadFile, toDocumentPath } from './loader.js';
+import { HearthyError } from '../errors.js';
+import { chunkPages, chunkText } from './chunker.js';
+import { extractDocumentText, findFiles, readSource, toDocumentPath } from './loader.js';
 
-export type FileStatus = 'added' | 'updated' | 'unchanged';
+export type FileStatus = 'added' | 'updated' | 'unchanged' | 'skipped';
 
 export interface FileEvent {
   path: string;
   status: FileStatus;
   chunks: number;
+  /** Why a file was skipped, e.g. a scanned PDF with no text layer. */
+  reason?: string;
 }
 
 export interface IngestSummary {
   added: number;
   updated: number;
   unchanged: number;
+  skipped: number;
   removed: number;
   chunks: number;
 }
@@ -38,10 +42,17 @@ export async function ingest(
   onFile: (event: FileEvent) => void = () => {},
 ): Promise<IngestSummary> {
   const files = await findFiles(target);
-  const summary: IngestSummary = { added: 0, updated: 0, unchanged: 0, removed: 0, chunks: 0 };
+  const summary: IngestSummary = {
+    added: 0,
+    updated: 0,
+    unchanged: 0,
+    skipped: 0,
+    removed: 0,
+    chunks: 0,
+  };
 
   for (const filePath of files) {
-    const file = await loadFile(filePath);
+    const file = await readSource(filePath);
     const { rows } = await pool.query<{ sha256: string }>(
       'SELECT sha256 FROM documents WHERE path = $1',
       [file.path],
@@ -54,10 +65,22 @@ export async function ingest(
       continue;
     }
 
-    const chunks = chunkText(file.content, {
-      size: config.chunkSize,
-      overlap: config.chunkOverlap,
-    });
+    // Only now, after the hash check, pay for extraction (slow for large PDFs).
+    let document;
+    try {
+      document = await extractDocumentText(file);
+    } catch (err) {
+      // One unreadable file should not abort a folder; it is retried on the next ingest.
+      if (!(err instanceof HearthyError)) throw err;
+      summary.skipped++;
+      onFile({ path: file.path, status: 'skipped', chunks: 0, reason: err.message });
+      continue;
+    }
+
+    const options = { size: config.chunkSize, overlap: config.chunkOverlap };
+    const chunks = document.pages
+      ? chunkPages(document.pages, options)
+      : chunkText(document.text, options);
     // Embed before opening the transaction so a slow model never holds a connection open.
     const embeddings = await embedder.embed(chunks, 'document');
     await replaceDocument(pool, file.path, file.sha256, chunks, embeddings);

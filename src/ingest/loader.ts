@@ -2,14 +2,16 @@ import { createHash } from 'node:crypto';
 import { readdir, readFile, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { HearthyError } from '../errors.js';
+import { extractPdfPages } from './pdf.js';
 
-export const SUPPORTED_EXTENSIONS = new Set(['.md', '.markdown', '.txt']);
+export const SUPPORTED_EXTENSIONS = new Set(['.md', '.markdown', '.txt', '.pdf']);
 const IGNORED_DIRS = new Set(['node_modules', '.git', 'dist', 'build', '.venv', '__pycache__']);
 
 export interface SourceFile {
   /** Absolute path with forward slashes; the document's identity in the database. */
   path: string;
-  content: string;
+  bytes: Uint8Array;
+  /** SHA-256 of the raw bytes, used to skip unchanged files. */
   sha256: string;
 }
 
@@ -71,8 +73,33 @@ export async function findFiles(target: string): Promise<string[]> {
   return files.sort();
 }
 
-export async function loadFile(documentPath: string): Promise<SourceFile> {
-  const content = await readFile(documentPath, 'utf8');
-  const sha256 = createHash('sha256').update(content).digest('hex');
-  return { path: documentPath, content, sha256 };
+/**
+ * Reads a file's bytes and hashes them. Hashing the raw bytes, not extracted text, lets ingest skip
+ * an unchanged PDF before paying for text extraction.
+ */
+export async function readSource(documentPath: string): Promise<SourceFile> {
+  const bytes = await readFile(documentPath);
+  const sha256 = createHash('sha256').update(bytes).digest('hex');
+  return { path: documentPath, bytes, sha256 };
+}
+
+export interface DocumentText {
+  /** The whole document as one string. */
+  text: string;
+  /** Text per page for paged formats (PDF), so chunks can cite a page; null otherwise. */
+  pages: string[] | null;
+}
+
+/** Turns a file's bytes into text according to its extension. */
+export async function extractDocumentText(file: SourceFile): Promise<DocumentText> {
+  if (path.extname(file.path).toLowerCase() === '.pdf') {
+    const pages = await extractPdfPages(file.bytes);
+    return { text: pages.join('\n\n'), pages };
+  }
+  return { text: new TextDecoder('utf-8').decode(file.bytes), pages: null };
+}
+
+/** Reads and extracts in one step, for callers that do not care about change detection. */
+export async function loadDocument(documentPath: string): Promise<DocumentText> {
+  return extractDocumentText(await readSource(documentPath));
 }
