@@ -30,6 +30,17 @@ export function chunkText(text: string, { size, overlap }: ChunkOptions): string
   );
 }
 
+/**
+ * Chunks a paged document (PDF) page by page and starts every chunk with "[page N]", so the model
+ * can cite the page and the reader can find the passage. Chunks never span two pages: a paragraph
+ * that crosses a page break is split there, the price of exact page numbers.
+ */
+export function chunkPages(pages: string[], options: ChunkOptions): string[] {
+  return pages.flatMap((page, i) =>
+    chunkText(page, options).map((chunk) => `[page ${i + 1}] ${chunk}`),
+  );
+}
+
 /** Splits markdown at headings, ignoring `#` lines inside fenced code blocks. */
 export function splitSections(text: string): string[] {
   const sections: string[] = [];
